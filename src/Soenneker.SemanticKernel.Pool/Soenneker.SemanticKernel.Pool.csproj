@@ -46,7 +46,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.SemanticKernel.Cache" Version="11.0.929" />
+        <PackageReference Include="Soenneker.SemanticKernel.Cache" Version="11.0.931" />
         <PackageReference Include="Soenneker.Utils.Delay" Version="11.0.115" />
     </ItemGroup>
 </Project>
