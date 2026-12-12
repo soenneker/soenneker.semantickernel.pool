@@ -12,10 +12,10 @@ namespace Soenneker.SemanticKernel.Pool;
 /// <inheritdoc cref="IKernelRateLimiter"/>
 public sealed class KernelRateLimiter : IKernelRateLimiter
 {
-    private readonly Queue<DateTimeOffset> _secondWindow = new();
-    private readonly Queue<DateTimeOffset> _minuteWindow = new();
-    private readonly Queue<DateTimeOffset> _dayWindow = new();
-    private readonly Queue<(DateTimeOffset Timestamp, int Tokens)> _tokenDayWindow = new();
+    private readonly Queue<long> _secondWindow = new();
+    private readonly Queue<long> _minuteWindow = new();
+    private readonly Queue<long> _dayWindow = new();
+    private readonly Queue<(long Timestamp, int Tokens)> _tokenDayWindow = new();
 
     private readonly int? _requestsPerSecond;
     private readonly int? _requestsPerMinute;
@@ -43,6 +43,8 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
     /// <returns>true if the requested update was applied; otherwise, false.</returns>
     public async ValueTask<bool> TryConsume(int tokens, CancellationToken cancellationToken = default)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(tokens);
+        cancellationToken.ThrowIfCancellationRequested();
         if (_requestsPerSecond is null && _requestsPerMinute is null && _requestsPerDay is null && _tokensPerDay is null)
         {
             return true;
@@ -66,10 +68,10 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
             if (_requestsPerDay is int rpd && _dayWindow.Count >= rpd)
                 return false;
 
-            if (_tokensPerDay is int tpd && GetTokenSum() + tokens > tpd)
+            if (_tokensPerDay is int tpd && (long)_tokenSum + tokens > tpd)
                 return false;
 
-            var ts = new DateTimeOffset(now.Ticks, TimeSpan.Zero); // reuse trimmed
+            long ts = now.Ticks;
 
             if (_requestsPerSecond is not null)
                 _secondWindow.Enqueue(ts);
@@ -78,7 +80,7 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
             if (_requestsPerDay is not null)
                 _dayWindow.Enqueue(ts);
 
-            if (_tokensPerDay is not null)
+            if (_tokensPerDay is not null && tokens != 0)
             {
                 _tokenDayWindow.Enqueue((ts, tokens));
                 _tokenSum += tokens;
@@ -120,24 +122,22 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
         using (await _lock.Lock(cancellationToken).NoSync())
         {
             CleanupTokenWindow(_tokenDayWindow, DateTimeOffset.UtcNow.Ticks - TimeSpan.TicksPerDay);
-            return Math.Max(0, _tokensPerDay.Value - GetTokenSum());
+            return Math.Max(0, _tokensPerDay.Value - _tokenSum);
         }
     }
 
-    private static void CleanupWindow(Queue<DateTimeOffset> window, long cutoffTicks)
+    private static void CleanupWindow(Queue<long> window, long cutoffTicks)
     {
-        while (window.TryPeek(out DateTimeOffset ts) && ts.Ticks < cutoffTicks)
+        while (window.TryPeek(out long ts) && ts <= cutoffTicks)
             window.TryDequeue(out _);
     }
 
-    private void CleanupTokenWindow(Queue<(DateTimeOffset Timestamp, int Tokens)> window, long cutoffTicks)
+    private void CleanupTokenWindow(Queue<(long Timestamp, int Tokens)> window, long cutoffTicks)
     {
-        while (window.TryPeek(out (DateTimeOffset Timestamp, int Tokens) item) && item.Timestamp.Ticks < cutoffTicks)
+        while (window.TryPeek(out (long Timestamp, int Tokens) item) && item.Timestamp <= cutoffTicks)
         {
             window.Dequeue();
             _tokenSum -= item.Tokens;
         }
     }
-
-    private int GetTokenSum() => _tokenSum;
 }

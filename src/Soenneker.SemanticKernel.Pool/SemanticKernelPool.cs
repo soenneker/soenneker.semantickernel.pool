@@ -33,43 +33,45 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
             type = KernelType.Chat;
         }
 
-        SubPool pool = _subPools.GetOrAdd(poolId, _ => new SubPool());
-
+        var candidates = new List<(string Key, IKernelPoolEntry Entry)>();
         while (!cancellationToken.IsCancellationRequested)
         {
-            List<(string Key, IKernelPoolEntry Entry)> candidates;
+            if (!_subPools.TryGetValue(poolId, out SubPool? pool))
+            {
+                await DelayUtil.Delay(500, cancellationToken: cancellationToken).NoSync();
+                continue;
+            }
 
             using (await pool.QueueLock.Lock(cancellationToken).NoSync())
             {
-                candidates = new List<(string, IKernelPoolEntry)>(pool.Entries.Count);
-
+                candidates.EnsureCapacity(pool.OrderedKeys.Count);
                 foreach (string key in pool.OrderedKeys)
                 {
-                    if (!pool.Entries.TryGetValue(key, out IKernelPoolEntry? entry))
-                        continue;
-
-                    if (entry.Options.Type != type)
-                        continue;
-
-                    candidates.Add((key, entry));
+                    if (pool.Entries.TryGetValue(key, out IKernelPoolEntry? entry) && entry.Options.Type == type)
+                        candidates.Add((key, entry));
                 }
             }
 
             foreach ((string key, IKernelPoolEntry entry) in candidates)
             {
-                if (!await entry.IsAvailable(cancellationToken).NoSync())
+                if (!IsCurrent(key, entry) || !await entry.IsAvailable(cancellationToken).NoSync())
                     continue;
 
-                if (!pool.Entries.TryGetValue(key, out IKernelPoolEntry? stillLive) || stillLive.Options.Type != type)
-                {
+                // Availability checks can run arbitrary caller code, including replacement of this key.
+                if (!IsCurrent(key, entry))
                     continue;
-                }
 
                 Kernel kernel = await _kernelCache.Get(key, entry.Options, cancellationToken).NoSync();
-                return (kernel, entry);
+                if (IsCurrent(key, entry))
+                    return (kernel, entry);
             }
 
-            await DelayUtil.Delay(TimeSpan.FromMilliseconds(500), null, cancellationToken).NoSync();
+            candidates.Clear();
+            await DelayUtil.Delay(500, cancellationToken: cancellationToken).NoSync();
+
+            bool IsCurrent(string key, IKernelPoolEntry entry) =>
+                _subPools.TryGetValue(poolId, out SubPool? active) && ReferenceEquals(pool, active) &&
+                pool.Entries.TryGetValue(key, out IKernelPoolEntry? live) && ReferenceEquals(entry, live) && live.Options.Type == type;
         }
 
         return (null, null);
@@ -103,14 +105,19 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
 
     public async ValueTask Add(string poolId, string entryKey, IKernelPoolEntry entry, CancellationToken cancellationToken = default)
     {
-        SubPool pool = _subPools.GetOrAdd(poolId, _ => new SubPool());
-
-        if (pool.Entries.TryAdd(entryKey, entry))
+        cancellationToken.ThrowIfCancellationRequested();
+        while (true)
         {
+            SubPool pool = _subPools.GetOrAdd(poolId, static _ => new SubPool());
             using (await pool.QueueLock.Lock(cancellationToken).NoSync())
             {
-                LinkedListNode<string> node = pool.OrderedKeys.AddLast(entryKey);
-                pool.NodeMap[entryKey] = node;
+                if (!_subPools.TryGetValue(poolId, out SubPool? current) || !ReferenceEquals(current, pool))
+                    continue;
+
+                if (pool.Entries.TryAdd(entryKey, entry))
+                    pool.NodeMap[entryKey] = pool.OrderedKeys.AddLast(entryKey);
+
+                return;
             }
         }
     }
@@ -120,42 +127,34 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
         if (!_subPools.TryGetValue(poolId, out SubPool? pool))
             return false;
 
-        if (!pool.Entries.TryRemove(entryKey, out _))
-            return false;
-
+        cancellationToken.ThrowIfCancellationRequested();
         using (await pool.QueueLock.Lock(cancellationToken).NoSync())
         {
-            if (pool.NodeMap.TryGetValue(entryKey, out LinkedListNode<string>? node))
-            {
-                pool.OrderedKeys.Remove(node);
-                pool.NodeMap.Remove(entryKey);
-            }
-        }
+            if (!_subPools.TryGetValue(poolId, out SubPool? current) || !ReferenceEquals(pool, current) ||
+                !pool.Entries.TryRemove(entryKey, out _))
+                return false;
 
-        await _kernelCache.Remove(entryKey, cancellationToken).NoSync();
+            if (pool.NodeMap.Remove(entryKey, out LinkedListNode<string>? node))
+                pool.OrderedKeys.Remove(node);
+
+            // Finish eviction before the key can be registered again.
+            await _kernelCache.Remove(entryKey, CancellationToken.None).NoSync();
+        }
         return true;
     }
 
     public async ValueTask Clear(string poolId, CancellationToken cancellationToken = default)
     {
-        if (!_subPools.TryRemove(poolId, out SubPool? pool))
-            return;
-
-        pool.Entries.Clear();
-
-        using (await pool.QueueLock.Lock(cancellationToken).NoSync())
-        {
-            pool.OrderedKeys = [];
-            pool.NodeMap.Clear();
-        }
-
-        await _kernelCache.Clear(cancellationToken).NoSync();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_subPools.TryRemove(poolId, out _))
+            await _kernelCache.Clear(CancellationToken.None).NoSync();
     }
 
     public async ValueTask ClearAll(CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         _subPools.Clear();
-        await _kernelCache.Clear(cancellationToken).NoSync();
+        await _kernelCache.Clear(CancellationToken.None).NoSync();
     }
 
     public bool TryGet(string poolId, string entryKey, out IKernelPoolEntry? entry)
