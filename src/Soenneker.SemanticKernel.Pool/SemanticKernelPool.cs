@@ -33,7 +33,6 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
             type = KernelType.Chat;
         }
 
-        var candidates = new List<(string Key, IKernelPoolEntry Entry)>();
         while (!cancellationToken.IsCancellationRequested)
         {
             if (!_subPools.TryGetValue(poolId, out SubPool? pool))
@@ -42,13 +41,21 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
                 continue;
             }
 
-            using (await pool.QueueLock.Lock(cancellationToken).NoSync())
+            var candidates = pool.Candidates;
+            if (candidates is null)
             {
-                candidates.EnsureCapacity(pool.OrderedKeys.Count);
-                foreach (string key in pool.OrderedKeys)
+                using (await pool.QueueLock.Lock(cancellationToken).NoSync())
                 {
-                    if (pool.Entries.TryGetValue(key, out IKernelPoolEntry? entry) && entry.Options.Type == type)
-                        candidates.Add((key, entry));
+                    candidates = pool.Candidates;
+                    if (candidates is null)
+                    {
+                        candidates = new (string Key, IKernelPoolEntry Entry)[pool.OrderedKeys.Count];
+                        int index = 0;
+                        foreach (string key in pool.OrderedKeys)
+                            candidates[index++] = (key, pool.Entries[key]);
+
+                        pool.Candidates = candidates;
+                    }
                 }
             }
 
@@ -66,7 +73,6 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
                     return (kernel, entry);
             }
 
-            candidates.Clear();
             await DelayUtil.Delay(500, cancellationToken: cancellationToken).NoSync();
 
             bool IsCurrent(string key, IKernelPoolEntry entry) =>
@@ -115,7 +121,10 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
                     continue;
 
                 if (pool.Entries.TryAdd(entryKey, entry))
+                {
                     pool.NodeMap[entryKey] = pool.OrderedKeys.AddLast(entryKey);
+                    pool.Candidates = null;
+                }
 
                 return;
             }
@@ -134,6 +143,7 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
                 !pool.Entries.TryRemove(entryKey, out _))
                 return false;
 
+            pool.Candidates = null;
             if (pool.NodeMap.Remove(entryKey, out LinkedListNode<string>? node))
                 pool.OrderedKeys.Remove(node);
 

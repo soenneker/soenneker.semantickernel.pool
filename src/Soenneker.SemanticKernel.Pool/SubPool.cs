@@ -26,4 +26,7 @@ public sealed class SubPool
     /// The queue lock.
     /// </summary>
     public readonly AsyncLock QueueLock = new();
+
+    // Published arrays never change. Writers invalidate the snapshot under QueueLock.
+    internal volatile (string Key, IKernelPoolEntry Entry)[]? Candidates;
 }
