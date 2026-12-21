@@ -86,10 +86,10 @@ public sealed class SemanticKernelPool : ISemanticKernelPool
     public async ValueTask<Dictionary<string, (int Second, int Minute, int Day)>> GetRemainingQuotas(string poolId,
         CancellationToken cancellationToken = default)
     {
-        var result = new Dictionary<string, (int, int, int)>();
-
         if (!_subPools.TryGetValue(poolId, out SubPool? pool))
-            return result;
+            return new Dictionary<string, (int, int, int)>();
+
+        var result = new Dictionary<string, (int, int, int)>(pool.Candidates?.Length ?? 0);
 
         foreach (KeyValuePair<string, IKernelPoolEntry> kvp in pool.Entries)
         {

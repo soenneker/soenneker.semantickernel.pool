@@ -19,6 +19,21 @@ public class SemanticKernelPoolManagerTests : HostedUnitTest
     }
 
     [Test]
+    public async Task Only_configured_windows_limit_consumption()
+    {
+        var unlimited = new KernelRateLimiter(new SemanticKernelOptions());
+        await Assert.That(await unlimited.TryConsume()).IsTrue();
+        await Assert.That(await unlimited.GetRemaining()).IsEqualTo((int.MaxValue, int.MaxValue, int.MaxValue));
+        await Assert.That(await unlimited.GetRemainingTokens()).IsEqualTo(int.MaxValue);
+
+        var limiter = new KernelRateLimiter(new SemanticKernelOptions { RequestsPerMinute = 1, TokensPerDay = 10 });
+        await Assert.That(await limiter.TryConsume(4)).IsTrue();
+        await Assert.That(await limiter.TryConsume(1)).IsFalse();
+        await Assert.That(await limiter.GetRemaining()).IsEqualTo((int.MaxValue, 0, int.MaxValue));
+        await Assert.That(await limiter.GetRemainingTokens()).IsEqualTo(6);
+    }
+
+    [Test]
     public async Task Removed_entry_is_not_returned_when_key_is_reused_during_availability_check()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
