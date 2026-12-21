@@ -13,7 +13,8 @@ public sealed class SubPool
     /// <summary>
     /// The entries.
     /// </summary>
-    public readonly ConcurrentDictionary<string, IKernelPoolEntry> Entries = new();
+    // Pool writes already run under QueueLock. Reads remain lock-free.
+    public readonly ConcurrentDictionary<string, IKernelPoolEntry> Entries = new(concurrencyLevel: 1, capacity: 7);
     /// <summary>
     /// The ordered keys.
     /// </summary>

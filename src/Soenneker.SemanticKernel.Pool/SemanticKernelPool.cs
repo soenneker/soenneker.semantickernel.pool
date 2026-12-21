@@ -17,7 +17,7 @@ namespace Soenneker.SemanticKernel.Pool;
 /// <inheritdoc cref="ISemanticKernelPool"/>
 public sealed class SemanticKernelPool : ISemanticKernelPool
 {
-    private readonly ConcurrentDictionary<string, SubPool> _subPools = new();
+    private readonly ConcurrentDictionary<string, SubPool> _subPools = new(concurrencyLevel: 4, capacity: 7);
     private readonly ISemanticKernelCache _kernelCache;
 
     public SemanticKernelPool(ISemanticKernelCache kernelCache)

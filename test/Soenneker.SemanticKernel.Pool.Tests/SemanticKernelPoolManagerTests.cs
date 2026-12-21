@@ -81,8 +81,26 @@ public class SemanticKernelPoolManagerTests : HostedUnitTest
     }
 
     [Test]
-    public void Default()
+    public async Task Concurrent_registration_preserves_entries_across_pool_resizes()
     {
+        const int poolCount = 12;
+        const int entriesPerPool = 32;
+        var options = new SemanticKernelOptions { Type = KernelType.Chat };
 
+        await Parallel.ForAsync(0, poolCount * entriesPerPool, async (i, token) =>
+        {
+            string pool = $"resize-{i % poolCount}";
+            string key = $"entry-{i}";
+            await _manager.Add(pool, key, options, token);
+        });
+
+        for (int i = 0; i < poolCount; i++)
+        {
+            string pool = $"resize-{i}";
+            var quotas = await _manager.GetRemainingQuotas(pool);
+            await Assert.That(quotas.Count).IsEqualTo(entriesPerPool);
+            for (int j = i; j < poolCount * entriesPerPool; j += poolCount)
+                await Assert.That(_manager.TryGet(pool, $"entry-{j}", out _)).IsTrue();
+        }
     }
 }
