@@ -19,6 +19,19 @@ public class SemanticKernelPoolManagerTests : HostedUnitTest
     }
 
     [Test]
+    public async Task Zero_token_requests_still_use_the_daily_request_budget()
+    {
+        var limiter = new KernelRateLimiter(new SemanticKernelOptions { RequestsPerDay = 2, TokensPerDay = 3 });
+        await Assert.That(await limiter.TryConsume(0)).IsTrue();
+        await Assert.That(await limiter.TryConsume(4)).IsFalse();
+        await Assert.That((await limiter.GetRemaining()).Day).IsEqualTo(1);
+        await Assert.That(await limiter.TryConsume(2)).IsTrue();
+        await Assert.That(await limiter.TryConsume(0)).IsFalse();
+        await Assert.That((await limiter.GetRemaining()).Day).IsEqualTo(0);
+        await Assert.That(await limiter.GetRemainingTokens()).IsEqualTo(1);
+    }
+
+    [Test]
     public async Task Only_configured_windows_limit_consumption()
     {
         var unlimited = new KernelRateLimiter(new SemanticKernelOptions());

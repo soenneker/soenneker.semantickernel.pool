@@ -36,10 +36,10 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
             _secondWindow = new Queue<long>();
         if (_requestsPerMinute is not null)
             _minuteWindow = new Queue<long>();
-        if (_requestsPerDay is not null)
-            _dayWindow = new Queue<long>();
         if (_tokensPerDay is not null)
             _tokenDayWindow = new Queue<(long, int)>();
+        if (_requestsPerDay is not null)
+            _dayWindow = new Queue<long>();
 
         if (_secondWindow is not null || _minuteWindow is not null || _dayWindow is not null || _tokenDayWindow is not null)
             _lock = new AsyncLock();
@@ -53,50 +53,78 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
     /// <param name="tokens">Tokens for the try consume operation.</param>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>true if the requested update was applied; otherwise, false.</returns>
-    public async ValueTask<bool> TryConsume(int tokens, CancellationToken cancellationToken = default)
+    public ValueTask<bool> TryConsume(int tokens, CancellationToken cancellationToken = default)
+    {
+        if (tokens < 0 || cancellationToken.IsCancellationRequested)
+            return ConsumeSlow(tokens, cancellationToken);
+
+        if (_lock is null)
+            return ValueTask.FromResult(true);
+
+        if (!_lock.TryLock(out Releaser lease))
+            return ConsumeSlow(tokens, cancellationToken);
+
+        using (lease)
+            return ValueTask.FromResult(ConsumeUnderLock(tokens));
+    }
+
+    private async ValueTask<bool> ConsumeSlow(int tokens, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(tokens);
         cancellationToken.ThrowIfCancellationRequested();
-        if (_lock is null)
-        {
-            return true;
-        }
-
-        using (await _lock.Lock(cancellationToken).NoSync())
-        {
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-
-            CleanupWindows(now.Ticks);
-
-            if (_requestsPerSecond is int rps && _secondWindow!.Count >= rps)
-                return false;
-
-            if (_requestsPerMinute is int rpm && _minuteWindow!.Count >= rpm)
-                return false;
-
-            if (_requestsPerDay is int rpd && _dayWindow!.Count >= rpd)
-                return false;
-
-            if (_tokensPerDay is int tpd && (long)_tokenSum + tokens > tpd)
-                return false;
-
-            long ts = now.Ticks;
-
-            _secondWindow?.Enqueue(ts);
-            _minuteWindow?.Enqueue(ts);
-            _dayWindow?.Enqueue(ts);
-
-            if (_tokenDayWindow is not null && tokens != 0)
-            {
-                _tokenDayWindow.Enqueue((ts, tokens));
-                _tokenSum += tokens;
-            }
-
-            return true;
-        }
+        using (await _lock!.Lock(cancellationToken).NoSync())
+            return ConsumeUnderLock(tokens);
     }
 
-    public async ValueTask<(int Second, int Minute, int Day)> GetRemaining(CancellationToken cancellationToken = default)
+    private bool ConsumeUnderLock(int tokens)
+    {
+        long ts = DateTime.UtcNow.Ticks;
+
+        CleanupWindows(ts);
+
+        if (_requestsPerSecond is int rps && _secondWindow!.Count >= rps)
+            return false;
+
+        if (_requestsPerMinute is int rpm && _minuteWindow!.Count >= rpm)
+            return false;
+
+        if (_requestsPerDay is int rpd && DailyCount >= rpd)
+            return false;
+
+        if (_tokensPerDay is int tpd && (long)_tokenSum + tokens > tpd)
+            return false;
+
+        _secondWindow?.Enqueue(ts);
+        _minuteWindow?.Enqueue(ts);
+
+        // Count each daily request once. Only token-bearing requests need a token entry.
+        if (_tokenDayWindow is not null && tokens != 0)
+        {
+            _tokenDayWindow.Enqueue((ts, tokens));
+            _tokenSum += tokens;
+        }
+        else
+            _dayWindow?.Enqueue(ts);
+
+        return true;
+    }
+
+    public ValueTask<(int Second, int Minute, int Day)> GetRemaining(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return RemainingSlow(cancellationToken);
+
+        if (_lock is null)
+            return ValueTask.FromResult((int.MaxValue, int.MaxValue, int.MaxValue));
+
+        if (!_lock.TryLock(out Releaser lease))
+            return RemainingSlow(cancellationToken);
+
+        using (lease)
+            return ValueTask.FromResult(RemainingUnderLock());
+    }
+
+    private async ValueTask<(int Second, int Minute, int Day)> RemainingSlow(CancellationToken cancellationToken)
     {
         if (_lock is null)
         {
@@ -105,17 +133,20 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
         }
 
         using (await _lock.Lock(cancellationToken).NoSync())
-        {
-            long nowTicks = DateTimeOffset.UtcNow.Ticks;
+            return RemainingUnderLock();
+    }
 
-            CleanupWindows(nowTicks);
+    private (int Second, int Minute, int Day) RemainingUnderLock()
+    {
+        long nowTicks = DateTime.UtcNow.Ticks;
 
-            int secondRemaining = _requestsPerSecond.HasValue ? Math.Max(0, _requestsPerSecond.Value - _secondWindow!.Count) : int.MaxValue;
-            int minuteRemaining = _requestsPerMinute.HasValue ? Math.Max(0, _requestsPerMinute.Value - _minuteWindow!.Count) : int.MaxValue;
-            int dayRemaining = _requestsPerDay.HasValue ? Math.Max(0, _requestsPerDay.Value - _dayWindow!.Count) : int.MaxValue;
+        CleanupWindows(nowTicks);
 
-            return (secondRemaining, minuteRemaining, dayRemaining);
-        }
+        int secondRemaining = _requestsPerSecond.HasValue ? Math.Max(0, _requestsPerSecond.Value - _secondWindow!.Count) : int.MaxValue;
+        int minuteRemaining = _requestsPerMinute.HasValue ? Math.Max(0, _requestsPerMinute.Value - _minuteWindow!.Count) : int.MaxValue;
+        int dayRemaining = _requestsPerDay.HasValue ? Math.Max(0, _requestsPerDay.Value - DailyCount) : int.MaxValue;
+
+        return (secondRemaining, minuteRemaining, dayRemaining);
     }
 
     /// <summary>
@@ -123,18 +154,31 @@ public sealed class KernelRateLimiter : IKernelRateLimiter
     /// </summary>
     /// <param name="cancellationToken">Token used to cancel the operation.</param>
     /// <returns>A task whose result is the requested value.</returns>
-    public async ValueTask<int> GetRemainingTokens(CancellationToken cancellationToken = default)
+    public ValueTask<int> GetRemainingTokens(CancellationToken cancellationToken = default)
     {
-        if (_tokensPerDay is null || _lock is null)
-            return int.MaxValue;
+        if (_tokensPerDay is not int limit || _lock is null)
+            return ValueTask.FromResult(int.MaxValue);
 
-        using (await _lock.Lock(cancellationToken).NoSync())
-        {
-            if (_tokenDayWindow is not null)
-                CleanupTokenWindow(_tokenDayWindow, DateTimeOffset.UtcNow.Ticks - TimeSpan.TicksPerDay);
-            return Math.Max(0, _tokensPerDay.Value - _tokenSum);
-        }
+        if (cancellationToken.IsCancellationRequested || !_lock.TryLock(out Releaser lease))
+            return RemainingTokensSlow(limit, cancellationToken);
+
+        using (lease)
+            return ValueTask.FromResult(RemainingTokensUnderLock(limit));
     }
+
+    private async ValueTask<int> RemainingTokensSlow(int limit, CancellationToken cancellationToken)
+    {
+        using (await _lock!.Lock(cancellationToken).NoSync())
+            return RemainingTokensUnderLock(limit);
+    }
+
+    private int RemainingTokensUnderLock(int limit)
+    {
+        CleanupTokenWindow(_tokenDayWindow!, DateTime.UtcNow.Ticks - TimeSpan.TicksPerDay);
+        return Math.Max(0, limit - _tokenSum);
+    }
+
+    private int DailyCount => _dayWindow!.Count + (_tokenDayWindow?.Count ?? 0);
 
     private void CleanupWindows(long ticks)
     {
